@@ -8,15 +8,14 @@ Pipeline:
 Three independent sensor sources with graduated forward-speed response:
 
   Lidar (LaserScan)  – /scan_corrected
-    > LIDAR_SLOW_DIST (1.00 m) : full speed
+    > LIDAR_SLOW_DIST (0.90 m) : full speed
     LIDAR_STOP_DIST .. LIDAR_SLOW_DIST : speed scaled linearly 0→100%
-    < LIDAR_STOP_DIST (0.70 m) : hard stop (see LIDAR_SLOW_DIST/LIDAR_STOP_DIST
-      comments below for the full 1.30/1.00 <-> 1.00/0.70 <-> 0.70/0.50 history)
+    < LIDAR_STOP_DIST (0.50 m) : hard stop
 
   Depth camera (PointCloud2)  – raw /points (independent of restamper)
-    > DEPTH_SLOW_DIST (1.00 m) : full speed
+    > DEPTH_SLOW_DIST (0.90 m) : full speed
     DEPTH_STOP_DIST .. DEPTH_SLOW_DIST : speed scaled linearly 0→100%
-    < DEPTH_STOP_DIST (0.70 m) : hard stop
+    < DEPTH_STOP_DIST (0.50 m) : hard stop
 
   Ultrasonic (Range x 2, front only — rear sensors removed)  – graduated, same ramp shape as lidar/depth above
     > US_FRONT_SLOW_DIST (0.55 m) : full speed forward
@@ -55,19 +54,20 @@ from sensor_msgs.msg import LaserScan, PointCloud2, Range
 from std_msgs.msg import Float32, String
 
 # ── Lidar ─────────────────────────────────────────────────────────────────────
-# Raised to 1.00/0.70 for increased safety margin.
-LIDAR_SLOW_DIST  = 1.00    # m   – begin speed reduction
-LIDAR_STOP_DIST  = 0.70    # m   – hard stop
-LIDAR_WIDTH_HALF = 0.50    # m   – half-width of danger corridor
+# 0.90/0.50 and +-0.30 (was 1.00/0.70, +-0.50): the wider, longer zone stopped
+# Argo for obstacles the controller was steering past (robot is 0.45 m wide).
+LIDAR_SLOW_DIST  = 0.90    # m   – begin speed reduction
+LIDAR_STOP_DIST  = 0.50    # m   – hard stop
+LIDAR_WIDTH_HALF = 0.30    # m   – half-width of danger corridor
 LIDAR_MIN_PTS    = 3       # minimum scan points to register an obstacle
 LIDAR_STALE_SECS = 1.0     # s   – treat as stale if no scan arrives
 
 # ── Depth camera ──────────────────────────────────────────────────────────────
-DEPTH_SLOW_DIST  = 1.00    # m   – begin speed reduction; must stay above DEPTH_STOP_DIST (points beyond it are ignored)
-DEPTH_STOP_DIST  = 0.70    # m   – hard stop
+DEPTH_SLOW_DIST  = 0.90    # m   – begin speed reduction; must stay above DEPTH_STOP_DIST (points beyond it are ignored)
+DEPTH_STOP_DIST  = 0.50    # m   – hard stop
 DEPTH_SLOW_PTS   = 5       # minimum pts to activate slow zone
 DEPTH_MIN_PTS    = 15      # minimum pts for hard stop (noise filter)
-DEPTH_WIDTH_HALF = 0.40    # m   – half-width of danger corridor
+DEPTH_WIDTH_HALF = 0.28    # m   – half-width of danger corridor
 DEPTH_HEIGHT_MIN = -1.30   # opt Y – lower bound (ignore floor)
 DEPTH_HEIGHT_MAX =  0.05   # opt Y – upper bound (ignore ceiling)
 DEPTH_STALE_SECS = 1.0     # s
