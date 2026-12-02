@@ -17,7 +17,7 @@ const ChevronDown = ({ open }) => (
 // Table cards for the selected map — each entry is one waypoint in
 // waypoints/<selectedMap>.json (same numeric-key convention waypoint_manager.py
 // uses: "0" is Home/dock and is never shown here as a table).
-export default function TablesPanel({ mapData, robotPose, connected, showToast, launcherUrl, selectedMap, onNavigate }) {
+export default function TablesPanel({ mapData, robotPose, poseStale, connected, showToast, launcherUrl, selectedMap, onNavigate }) {
   const [tables, setTables]       = useState({})
   const [orders, setOrders]       = useState({})
   const [expanded, setExpanded]   = useState(() => new Set())
@@ -88,7 +88,8 @@ export default function TablesPanel({ mapData, robotPose, connected, showToast, 
 
   const saveCurrentPosition = () => {
     if (!driveName.trim()) return
-    if (!robotPose) { showToast('Waiting for robot position…', 'warn'); return }
+    // A stale pose is the browser's cached one, not where Argo is now.
+    if (!robotPose || poseStale) { showToast('Waiting for a live robot position — is Argo running?', 'warn'); return }
     const key = nextKey()
     const theta = robotPose.theta || 0
     const qz = Math.sin(theta / 2)

@@ -47,7 +47,7 @@ class SlamTeleop(Node):
 
     def __init__(self):
         super().__init__('slam_teleop')
-        self._pub = self.create_publisher(Twist, '/cmd_vel', 10)
+        self._pub = self.create_publisher(Twist, '/cmd_vel_teleop', 10)
 
         self._lin      = 0.0
         self._ang      = 0.0

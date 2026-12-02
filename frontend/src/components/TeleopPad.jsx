@@ -80,7 +80,7 @@ export default function TeleopPad({ connected, compact = false }) {
   // a cached Topic silently publishing into a dead connection forever.
   const publish = useCallback((lx, az) => {
     try {
-      const topic = ros.topic('/cmd_vel', 'geometry_msgs/Twist')
+      const topic = ros.topic('/cmd_vel_teleop', 'geometry_msgs/Twist')
       if (!topic) {
         console.warn('cmd_vel topic not available')
         return

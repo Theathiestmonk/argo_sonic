@@ -20,8 +20,8 @@ import time
 import serial
 
 # ?? Current values in serial_bridge.py (for comparison) ?????????????????????
-WHEEL_RADIUS_NOW  = 0.0762
-POLE_PAIRS        = 10
+WHEEL_RADIUS_NOW  = 0.0889
+POLE_PAIRS        = 15
 TICKS_PER_REV     = POLE_PAIRS * 6          # 90
 M_PER_TICK_NOW    = (2 * math.pi * WHEEL_RADIUS_NOW) / TICKS_PER_REV
 
@@ -43,7 +43,7 @@ def _serial_reader(ser):
             line = ser.readline().decode('utf-8', errors='ignore').strip()
             if line.startswith('O '):
                 parts = line.split()
-                if len(parts) == 3:
+                if len(parts) in (3, 4):   # 4th field: IMU gyro
                     with _lock:
                         _left  = int(parts[1])
                         _right = int(parts[2])
@@ -79,6 +79,7 @@ def _print_results(distance_m, dl, dr):
         print('  ERROR: Zero ticks recorded ? was the robot actually moved?')
         return
 
+    dl, dr    = abs(dl), abs(dr)   # one motor counts backwards (invert_right)
     mpt_r     = distance_m / dr
     mpt_l     = distance_m / dl
     r_right   = (mpt_r * TICKS_PER_REV) / (2 * math.pi)
@@ -86,7 +87,7 @@ def _print_results(distance_m, dl, dr):
     new_scale = dr / dl
 
     pct_r = (r_right - WHEEL_RADIUS_NOW) / WHEEL_RADIUS_NOW * 100
-    pct_s = (new_scale - 2.1714) / 2.1714 * 100
+    pct_s = (new_scale - 1.0) * 100
 
     print(f'  Distance you pushed   : {distance_m:.4f} m')
     print(f'  Left  ticks counted   : {dl}')
@@ -102,7 +103,7 @@ def _print_results(distance_m, dl, dr):
     print(f'  WHEEL_RADIUS : {r_left:.5f} m')
     print()
     print(f'  ?? left_tick_scale ????????????????????????????????????')
-    print(f'  new value : {new_scale:.4f}   (was 2.1714,  {pct_s:+.1f}%)')
+    print(f'  new value : {new_scale:.4f}   (was 1.0,  {pct_s:+.1f}%)')
     print()
     print('  ?? Paste into serial_bridge.py ????????????????????????')
     print(f'  WHEEL_RADIUS  = {r_right:.5f}')

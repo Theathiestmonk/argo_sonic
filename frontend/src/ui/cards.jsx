@@ -78,7 +78,7 @@ export function TelemetryStrip({ drive = {}, sensors = {}, shield = {} }) {
 // ───────────────────────── Robot status ─────────────────────────
 // Nav2 startup progress: percentage, bar and a per-component checklist
 // ("Lidar is ready", "Motors are on"…) derived from the launcher's step history.
-function StartupSteps({ percent = 0, steps = [] }) {
+function StartupSteps({ percent = 0, steps = [], done: count = 0, total = 0, elapsed = 0 }) {
   const done = new Set(), failed = new Set()
   let active = null
   for (const st of steps) {
@@ -105,11 +105,17 @@ function StartupSteps({ percent = 0, steps = [] }) {
       <div className="a-loadbar" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
         <i style={{ width: `${Math.max(percent, 3)}%` }} />
       </div>
+      {total > 0 && (
+        <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 6 }}>
+          <small style={{ color: 'var(--a-muted)' }}>{count} of {total} steps done</small>
+          <small style={{ color: 'var(--a-muted)' }}>{Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, '0')}</small>
+        </div>
+      )}
     </div>
   )
 }
 
-export function RobotStatusCard({ connected, battery, task, estopped, onResume, navSteps, navPercent, navError, onRetry, navStopping }) {
+export function RobotStatusCard({ connected, battery, task, estopped, onResume, navSteps, navPercent, navInfo, navError, onRetry, navStopping }) {
   const pct = battery?.connected ? Math.max(0, Math.min(100, Math.round(battery.battery_percent))) : null
   const charging = !!battery?.charging
   const [hoverOpen, setHoverOpen] = useState(false)   // hover previews the status…
@@ -157,7 +163,7 @@ export function RobotStatusCard({ connected, battery, task, estopped, onResume, 
               <div className="a-meter ind" style={{ marginTop: 8 }}><i /></div>
             </div>
           )}
-          {!navStopping && navSteps && <StartupSteps percent={navPercent} steps={navSteps} />}
+          {!navStopping && navSteps && <StartupSteps percent={navPercent} steps={navSteps} {...navInfo} />}
           {!navStopping && !navSteps && navError && (
             <div className="a-box" style={{ borderColor: '#efc3be', background: 'var(--a-danger-soft)' }}>
               <small style={{ color: 'var(--a-danger)', display: 'block', marginBottom: 8 }}>{navError}</small>

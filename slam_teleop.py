@@ -121,7 +121,7 @@ def publish_stop_until_zero(pub):
 def main():
     rclpy.init()
     node = Node('slam_teleop')
-    pub  = node.create_publisher(Twist, '/cmd_vel', 10)
+    pub  = node.create_publisher(Twist, '/cmd_vel_teleop', 10)
 
     settings = termios.tcgetattr(sys.stdin)
     print(BANNER)

@@ -48,7 +48,7 @@ function ModeToggle({ mode, onAuto, onManual, onFreeRoam, disabled }) {
 }
 
 // ── Main panel ────────────────────────────────────────────────────────────────
-export default function ExplorationPanel({ mapData, robotPose, frontiers, connected, showToast, onDone, launcherUrl, startRetrying, stopRetrying }) {
+export default function ExplorationPanel({ mapData, robotPose, frontiers, connected, showToast, onDone, onMapSaved, launcherUrl, startRetrying, stopRetrying }) {
   const [mode, setMode]           = useState(null)
   const [saveName, setSaveName]   = useState('my_map')
   const [stackState, setStackState] = useState('unknown') // 'unknown'|'starting'|'running'|'stopped'
@@ -216,6 +216,14 @@ export default function ExplorationPanel({ mapData, robotPose, frontiers, connec
           () => {
             setSaving(false)
             showToast(`Map saved → ${path}`, 'ok')
+            // Places labelled next belong to this map, not the previously selected one.
+            onMapSaved?.(mapName)
+            // Remember where Argo is on the new map for the first navigate start.
+            fetch(`${launcherUrl}/pose/track`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ map: mapName }) }).catch(() => {})
+            // A map re-made under an old name has a new origin: its old places no longer line up.
+            fetch(`${launcherUrl}/waypoints/${encodeURIComponent(mapName)}`).then(r => r.json())
+              .then(d => { if (Object.keys(d || {}).length) showToast(`"${mapName}" already had saved places — check or re-save them on the new map`, 'danger') })
+              .catch(() => {})
 
             // Kick off NTFields training in the background — fire-and-forget
             // from this component's point of view, doesn't block the wizard.

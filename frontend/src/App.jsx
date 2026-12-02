@@ -526,7 +526,7 @@ export default function App() {
   }, [showToast])
 
 
-  const shared = { mapData, robotPose, frontiers, plannedPath, connected, showToast, launcherUrl: launcherUrl(rosUrl), startRetrying, stopRetrying }
+  const shared = { mapData, robotPose, poseStale, frontiers, plannedPath, connected, showToast, launcherUrl: launcherUrl(rosUrl), startRetrying, stopRetrying }
 
   const activeNav = showSettings ? 'settings' : view === 'menu' ? 'menu' : view === 'orders' ? 'orders' : view === 'wizard' ? (step === 2 ? 'tables' : 'map') : 'overview'
   const goDashboard = () => { setShowSettings(false); setView('dashboard'); setStep(0) }
@@ -560,11 +560,11 @@ export default function App() {
   const toggleEstop = () => {
     const base = launcherUrl(rosUrl)
     if (!estopped) {
-      try { if (ros?.connection?.isConnected) ros.topic('/cmd_vel', 'geometry_msgs/Twist')?.publish({ linear: { x: 0, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0 } }) } catch { /* launcher cut below */ }
+      try { if (ros?.connection?.isConnected) ros.topic('/cmd_vel_teleop', 'geometry_msgs/Twist')?.publish({ linear: { x: 0, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0 } }) } catch { /* launcher cut below */ }
       setEstopped(true)   // optimistic; the 3 s poll corrects it if the launcher disagrees
       fetch(`${base}/estop`, { method: 'POST' })
         .then(r => { if (!r.ok) throw new Error(r.status); showToast('Emergency stop — motors cut', 'danger') })
-        .catch(() => { setEstopped(false); showToast('Could not reach launcher for emergency stop', 'danger') })
+        .catch(() => { setEstopped(false); showToast('Emergency stop failed — cut motor power', 'danger') })
     } else {
       fetch(`${base}/estop/resume`, { method: 'POST' })
         .then(r => { if (!r.ok) throw new Error(r.status); setEstopped(false); showToast('Motors resumed', 'ok') })
@@ -593,7 +593,7 @@ export default function App() {
       {navStopping ? (
         <button className="a-btn gold-soft" disabled><span className="a-spin" />Stopping…</button>
       ) : navInitializing && navRunning ? (
-        <button className="a-btn gold-soft" disabled={navBusy} title={(navProgress || 'Starting Argo…') + ' — click to cancel'} onClick={stopArgo}><span className="a-spin" />Starting… ✕</button>
+        <button className="a-btn gold-soft" disabled={navBusy} title={(navProgress || 'Starting Argo…') + ' — click to cancel'} onClick={stopArgo}><span className="a-spin" />Starting…{navPct > 0 ? ` ${navPct}%` : ''} ✕</button>
       ) : navReady ? (
         <button className="a-btn gold-outline" disabled={navBusy} title="Stop navigation and motors" onClick={stopArgo}>■ Stop Argo</button>
       ) : (
@@ -678,7 +678,7 @@ export default function App() {
                 ))}
               </nav>
               {step === 0 && <EnvironmentSelector onSelect={env => { setSelectedEnv(env); setStep(1) }} onNewMap={() => { setSelectedEnv(null); setStep(1) }} />}
-              {step === 1 && <ExplorationPanel {...shared} onDone={() => setStep(2)} />}
+              {step === 1 && <ExplorationPanel {...shared} onMapSaved={setSelectedMap} onDone={() => setStep(2)} />}
               {step === 2 && (
                 <>
                   <TablesPanel {...shared} selectedMap={selectedMap} onNavigate={sendNavGoal} />

@@ -1,5 +1,6 @@
 import rclpy
 from rclpy.node import Node
+from action_msgs.srv import CancelGoal
 from geometry_msgs.msg import Twist, TransformStamped
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Range
@@ -20,6 +21,13 @@ METERS_PER_TICK = (2 * math.pi * WHEEL_RADIUS) / TICKS_PER_REV
 # IMU complementary filter ? how much to trust IMU gyro vs wheel odometry for angle
 # 0.0 = 100% wheels,  1.0 = 100% IMU,  0.95 = recommended
 IMU_ALPHA = 0.95
+STILL_SECONDS  = 1.0    # wheels still this long before the robot counts as parked
+STILL_GYRO_MAX = 0.05   # rad/s; a faster reading means it really is turning
+BIAS_TAU       = 5.0    # s; how quickly the resting bias estimate follows
+
+# Manual override
+TELEOP_HOLD_S = 1.0   # s; autonomy stays blocked at least this long after the last teleop message
+AUTO_QUIET_S  = 0.5   # s; and until autonomy has sent no motion for this long
 
 # Velocity limits
 VMAX   = 3.0    # m/s – cap wheel speed (raised for teleop; nav2 vx_max is still 0.5; firmware DAC_MAX=135 is the real ceiling)
@@ -54,6 +62,11 @@ class SerialBridge(Node):
         self.left_tick_scale    = self.get_parameter('left_tick_scale').value
         self.disable_tank_turns = self.get_parameter('disable_tank_turns').value
         self.imu_flip_z         = self.get_parameter('imu_flip_z').value
+        # True turn / gyro-reported turn; measure by rotating the robot 10 times.
+        self.declare_parameter('gyro_scale', 1.0)
+        self.gyro_scale         = self.get_parameter('gyro_scale').value
+        self._gyro_bias         = 0.0   # residual MPU6050 bias, learned at rest
+        self._still_time        = 0.0   # seconds with no encoder tick and no turn
         self.invert_left        = self.get_parameter('invert_left').value
         self.invert_right       = self.get_parameter('invert_right').value
 
@@ -90,8 +103,20 @@ class SerialBridge(Node):
         # individually; dashboard telemetry wants both sides separately.
         self.wheel_speed_pub = self.create_publisher(Float32MultiArray, '/wheel_speeds', 10)
         self.tf_broadcaster = TransformBroadcaster(self)
+        # /cmd_vel is autonomy (safety shield), /cmd_vel_teleop is the operator.
+        # Teleop always wins and cancels the active Nav2 goal.
         self.cmd_sub        = self.create_subscription(
-            Twist, '/cmd_vel', self.cmd_cb, 10)
+            Twist, '/cmd_vel', self.auto_cmd_cb, 10)
+        self.teleop_sub     = self.create_subscription(
+            Twist, '/cmd_vel_teleop', self.teleop_cmd_cb, 10)
+        self._override        = False
+        self._last_teleop     = 0.0
+        self._last_auto_move  = 0.0
+        self._last_cancel     = 0.0
+        self._cancel_clients  = [
+            self.create_client(CancelGoal, f'/{name}/_action/cancel_goal')
+            for name in ('navigate_to_pose', 'navigate_through_poses')
+        ]
 
         # Ultrasonic Range publishers ? FL, FR, BL, BR
         _us_names = ['front_left', 'front_right', 'back_left', 'back_right']
@@ -201,6 +226,38 @@ class SerialBridge(Node):
         even though the commanded /cmd_vel curve itself was smooth.
         """
         return v * 60.0 / (2.0 * math.pi * WHEEL_RADIUS)
+
+    def teleop_cmd_cb(self, msg: Twist):
+        now = time.monotonic()
+        if not self._override:
+            self._override = True
+            self.get_logger().warn('Manual override: autonomy blocked, cancelling navigation goals')
+        self._last_teleop = now
+        # Repeated while teleop is active, so a goal sent meanwhile is cancelled too.
+        if now - self._last_cancel >= 1.0:
+            self._last_cancel = now
+            self._cancel_nav_goals()
+        self.cmd_cb(msg)
+
+    def auto_cmd_cb(self, msg: Twist):
+        if self._override:
+            now = time.monotonic()
+            released = (now - self._last_teleop > TELEOP_HOLD_S
+                        and now - self._last_auto_move > AUTO_QUIET_S)
+            moving = abs(msg.linear.x) >= 0.01 or abs(msg.angular.z) >= 0.01
+            if moving:
+                self._last_auto_move = now
+            if not released:
+                return
+            self._override = False
+            self.get_logger().info('Manual override released: accepting autonomy commands')
+        self.cmd_cb(msg)
+
+    def _cancel_nav_goals(self):
+        for client in self._cancel_clients:
+            if client.service_is_ready():
+                # An all-zero goal id and stamp means "cancel every goal".
+                client.call_async(CancelGoal.Request())
 
     def cmd_cb(self, msg: Twist):
         self.last_cmd = self.get_clock().now()
@@ -381,7 +438,20 @@ class SerialBridge(Node):
         self.last_time = now
 
         if gyro_z is not None and dt > 0:
-            d_theta = IMU_ALPHA * (gyro_z * dt) + (1.0 - IMU_ALPHA) * d_theta_wheel
+            rate = gyro_z - self._gyro_bias
+            # Zero-velocity update: the MPU6050 bias drifts with temperature and
+            # the firmware only measures it at boot. With both wheels still, any
+            # small rate is bias: learn it and hold the heading.
+            if dl == 0 and dr == 0 and abs(rate) < STILL_GYRO_MAX:
+                self._still_time += dt
+            else:
+                self._still_time = 0.0
+            if self._still_time > STILL_SECONDS:
+                self._gyro_bias += min(dt / BIAS_TAU, 1.0) * rate
+                d_theta = 0.0
+            else:
+                d_theta = (IMU_ALPHA * (rate * self.gyro_scale * dt)
+                           + (1.0 - IMU_ALPHA) * d_theta_wheel)
         else:
             d_theta = d_theta_wheel
 

@@ -537,7 +537,7 @@
       connected = true
       document.getElementById('connDot').classList.add('on')
       document.getElementById('connLabel').textContent = 'Connected'
-      cmdVelTopic = new ROSLIB.Topic({ ros, name: '/cmd_vel', messageType: 'geometry_msgs/Twist' })
+      cmdVelTopic = new ROSLIB.Topic({ ros, name: '/cmd_vel_teleop', messageType: 'geometry_msgs/Twist' })
       goalTopic   = new ROSLIB.Topic({ ros, name: '/goal_pose', messageType: 'geometry_msgs/PoseStamped' })
     })
     ros.on('close',   () => { connected = false; document.getElementById('connDot').classList.remove('on'); document.getElementById('connLabel').textContent = 'Disconnected' })

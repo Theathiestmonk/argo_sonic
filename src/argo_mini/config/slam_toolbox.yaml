@@ -20,7 +20,7 @@ slam_toolbox:
     # config; unbiased scan-matching with no starting assumption is the
     # real default). false restores that — matches nav.launch.py's own
     # comment on this exact node ("no initial pose needed") and lets
-    # argo_sonic_nav.py's seed_initial_pose() (a real saved last-position,
+    # argo_sonic_nav.py's start_pose() (a real saved last-position,
     # not a fixed guess — see save_last_pose() in cleanup()) be the only
     # starting-pose hint in play, when one exists at all.
     map_start_at_dock: false

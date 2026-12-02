@@ -27,6 +27,12 @@ from tf2_ros import TransformException
 
 from .ntfields_model import NTFieldsModel, CoordNormalizer
 
+# Route preview: once planning requests stop (goal cancelled, e.g. by manual
+# teleop), keep drawing the route from the robot to that goal. Display only.
+PREVIEW_IDLE_S  = 3.0    # s without a planning request before previewing
+PREVIEW_PERIOD  = 1.0    # s between preview updates
+PREVIEW_REACHED = 0.40   # m; goal counts as reached, so the route is cleared
+
 
 def _chaikin_smooth(points: list, iterations: int = 3) -> list:
     """Chaikin's corner-cutting: replaces each interior corner with two
@@ -168,6 +174,9 @@ class NTFieldsPlannerNode(LifecycleNode):
             goal_callback    = lambda _req: GoalResponse.ACCEPT,
             cancel_callback  = lambda _req: CancelResponse.ACCEPT,
         )
+        self._route_goal    = None   # (x, y) of the last goal planned from the robot
+        self._last_request  = 0.0
+        self._preview_timer = self.create_timer(PREVIEW_PERIOD, self._preview_route)
         self.get_logger().info('[NTFieldsPlanner] ACTIVE – ready for ComputePathToPose')
         return TransitionCallbackReturn.SUCCESS
 
@@ -176,6 +185,8 @@ class NTFieldsPlannerNode(LifecycleNode):
     def on_deactivate(self, state: State) -> TransitionCallbackReturn:
         if hasattr(self, '_action_server'):
             self._action_server.destroy()
+        if hasattr(self, '_preview_timer'):
+            self.destroy_timer(self._preview_timer)
         return TransitionCallbackReturn.SUCCESS
 
     def on_cleanup(self, state: State) -> TransitionCallbackReturn:
@@ -192,6 +203,7 @@ class NTFieldsPlannerNode(LifecycleNode):
         req    = goal_handle.request
         result = ComputePathToPose.Result()
         t0     = time.time()
+        self._last_request = time.monotonic()
 
         goal_xy = np.array([req.goal.pose.position.x,
                              req.goal.pose.position.y], dtype=np.float32)
@@ -217,59 +229,95 @@ class NTFieldsPlannerNode(LifecycleNode):
             goal_handle.abort()
             return result
 
-        # Normalise → model space
-        s_n = self._norm.to_model(start_xy)
-        g_n = self._norm.to_model(goal_xy)
-
-        # Gradient-descent path
-        path_n = self._model.predict_path(
-            s_n, g_n,
-            step_size = self._step_size,
-            tol       = self._tol,
-            max_iter  = self._max_iter,
-        )
-
-        if path_n is None or len(path_n) < 2:
+        smoothed_pts = self._compute_points(start_xy, goal_xy)
+        if smoothed_pts is None:
             self.get_logger().warn('[NTFieldsPlanner] predict_path returned empty path')
             goal_handle.abort()
             return result
 
-        # World-space points, then smoothed — predict_path()'s fixed-step
-        # gradient descent produces a "polygon" (locks in direction for
-        # each ~0.30m step, only bends sharply at a learned obstacle
-        # boundary); Chaikin smoothing rounds those corners into a curve
-        # MPPI can track without the sharp heading snaps. Smoothed in
-        # world space (metres) rather than normalised model space — purely
-        # geometric, so it doesn't matter which, but keeps this step
-        # decoupled from the model's own coordinate handling.
-        world_pts = [tuple(self._norm.to_world(pt_n)) for pt_n in path_n]
-        smoothed_pts = _chaikin_smooth(world_pts)
+        path_msg = self._to_path(smoothed_pts)
 
-        # Build nav_msgs/Path
-        path_msg              = Path()
-        path_msg.header.frame_id = 'map'
-        path_msg.header.stamp    = self.get_clock().now().to_msg()
-
-        for x, y in smoothed_pts:
-            pose  = PoseStamped()
-            pose.header            = path_msg.header
-            pose.pose.position.x   = float(x)
-            pose.pose.position.y   = float(y)
-            pose.pose.position.z   = 0.0
-            pose.pose.orientation.w = 1.0
-            path_msg.poses.append(pose)
+        # Nav2's goal checker and MPPI's GoalAngleCritic take the goal from the
+        # path's LAST pose, so the requested heading must be carried there.
+        q = req.goal.pose.orientation
+        if q.z == 0.0 and q.w in (0.0, 1.0):
+            # No heading requested (places clicked on the map): arrive facing
+            # the direction of travel, or stay as is when already close.
+            yaw = None
+            if np.linalg.norm(goal_xy - start_xy) < 0.5:
+                yaw = self._robot_yaw()
+            if yaw is None:
+                back = next((p for p in reversed(smoothed_pts)
+                             if np.hypot(goal_xy[0] - p[0], goal_xy[1] - p[1]) > 0.2),
+                            smoothed_pts[0])
+                yaw = float(np.arctan2(goal_xy[1] - back[1], goal_xy[0] - back[0]))
+            path_msg.poses[-1].pose.orientation.z = float(np.sin(yaw / 2.0))
+            path_msg.poses[-1].pose.orientation.w = float(np.cos(yaw / 2.0))
+        else:
+            path_msg.poses[-1].pose.orientation = q
 
         elapsed = time.time() - t0
         self.get_logger().info(
             f'[NTFieldsPlanner] path ready  '
-            f'waypoints={len(path_n)}->{len(smoothed_pts)} (smoothed)  t={elapsed*1000:.1f}ms')
+            f'waypoints={len(smoothed_pts)} (smoothed)  t={elapsed*1000:.1f}ms')
 
         self._plan_pub.publish(path_msg)
+        if not req.use_start:
+            self._route_goal   = (float(goal_xy[0]), float(goal_xy[1]))
+            self._last_request = time.monotonic()
         result.path = path_msg
         result.planning_time.sec     = int(elapsed)
         result.planning_time.nanosec = int((elapsed % 1.0) * 1e9)
         goal_handle.succeed()
         return result
+
+    # ── Path computation ───────────────────────────────────────────────────────
+
+    def _compute_points(self, start_xy, goal_xy):
+        # Gradient-descent path in normalised model space
+        path_n = self._model.predict_path(
+            self._norm.to_model(start_xy),
+            self._norm.to_model(goal_xy),
+            step_size = self._step_size,
+            tol       = self._tol,
+            max_iter  = self._max_iter,
+        )
+        if path_n is None or len(path_n) < 2:
+            return None
+        # World-space points, then smoothed: predict_path()'s fixed-step
+        # descent produces a "polygon", and Chaikin smoothing rounds its
+        # corners into a curve MPPI can track without sharp heading snaps.
+        return _chaikin_smooth([tuple(self._norm.to_world(p)) for p in path_n])
+
+    def _to_path(self, points):
+        path_msg                 = Path()
+        path_msg.header.frame_id = 'map'
+        path_msg.header.stamp    = self.get_clock().now().to_msg()
+        for x, y in points:
+            pose  = PoseStamped()
+            pose.header             = path_msg.header
+            pose.pose.position.x    = float(x)
+            pose.pose.position.y    = float(y)
+            pose.pose.orientation.w = 1.0
+            path_msg.poses.append(pose)
+        return path_msg
+
+    def _preview_route(self):
+        if self._route_goal is None or time.monotonic() - self._last_request < PREVIEW_IDLE_S:
+            return
+        start_xy = self._robot_xy()
+        if start_xy is None:
+            return
+        goal_xy = np.array(self._route_goal, dtype=np.float32)
+        if np.linalg.norm(goal_xy - start_xy) <= PREVIEW_REACHED:
+            self._route_goal = None
+            self._plan_pub.publish(self._to_path([]))   # empty path clears the map
+            return
+        if not self._in_domain(start_xy):
+            return
+        points = self._compute_points(start_xy, goal_xy)
+        if points is not None:
+            self._plan_pub.publish(self._to_path(points))
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -279,6 +327,15 @@ class NTFieldsPlannerNode(LifecycleNode):
                 'map', 'base_link', rclpy.time.Time())
             return np.array([t.transform.translation.x,
                              t.transform.translation.y], dtype=np.float32)
+        except TransformException:
+            return None
+
+    def _robot_yaw(self):
+        try:
+            q = self._tf_buf.lookup_transform(
+                'map', 'base_link', rclpy.time.Time()).transform.rotation
+            return float(np.arctan2(2 * (q.w * q.z + q.x * q.y),
+                                    1 - 2 * (q.y * q.y + q.z * q.z)))
         except TransformException:
             return None
 

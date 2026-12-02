@@ -4,24 +4,14 @@ Argo Sonic – NTFields Navigation Launcher
 Usage: python3 argo_sonic_nav.py [--no-cam] [--map /path/to/map]
 """
 
-import os, sys, re, time, signal, shutil, subprocess, threading, argparse, io, select, json, fcntl
+import os, sys, re, math, time, signal, shutil, subprocess, threading, argparse, io, select, json, fcntl
 from datetime import datetime
 from pathlib import Path
 
+import pose_store
+
 WHEEL_RADIUS = 0.0762
 WHEEL_BASE   = 0.41
-
-# Where the robot's last localized pose gets saved on shutdown and read
-# back on the next start — see save_last_pose()/seed_initial_pose() below.
-# /tmp, not somewhere in the repo, since a genuine reboot (not just a
-# Stop/Start Argo cycle) makes a saved pose no more trustworthy than not
-# having one — if the robot got physically moved while powered off, this
-# should NOT survive that.
-LAST_POSE_PATH = "/tmp/argo_last_pose.json"
-# A saved pose older than this is more likely to reflect the robot having
-# been moved by hand since than to still be accurate — skip seeding rather
-# than confidently feed slam_toolbox a stale guess.
-POSE_MAX_AGE_S = 3600
 
 # Repo root, derived from this file's own location — not hardcoded to
 # ~/my_project/argo_sonic, since this checkout can (and on the actual robot, does)
@@ -88,11 +78,6 @@ def row(content="", bg=BG_L, w=80):
 #  Global state
 # ──────────────────────────────────────────────────────────────────────────────
 pids       : dict = {}
-# Mutated (not reassigned) after build_env(home) runs in main(), so
-# cleanup() — a signal handler with no direct access to main()'s locals —
-# can still shell out with the correct sourced ROS environment to capture
-# the last pose. Empty until then; save_last_pose() no-ops safely on that.
-_last_env  : dict = {}
 log_lines  : list = []
 log_lock   = threading.Lock()
 ui_lock    = threading.Lock()
@@ -523,87 +508,25 @@ def wait_tf(parent, child, env, timeout=20):
     log(f"Timeout – TF {parent} -> {child} not available", "warn")
     return False
 
-def save_last_pose(env):
-    """Captures slam_toolbox's own last localized estimate — the SAME /pose
-    topic the dashboard's live map marker reads (see frontend/src/App.jsx's
-    mapPoseRef) — to LAST_POSE_PATH right before shutdown, so the NEXT
-    start can seed its scan-matcher from the robot's real last position
-    instead of assuming a fixed spot (e.g. "Kitchen") that may not be where
-    it actually is. Called first thing in cleanup(), while /pose is still
-    alive — best-effort: any failure here just means the next start won't
-    have a seed to work from, not a fatal error, since slam_toolbox's own
-    scan-matching doesn't strictly require one (see nav.launch.py's own
-    comment on this node)."""
-    slam = pids.get("SLAM Toolbox")
-    if slam is None or slam.poll() is not None:
-        return   # no live localizer (startup aborted early / crashed): nothing worth saving, and don't stall shutdown probing for one
-    if not env:
-        return   # cleanup() fired before build_env(home) ever ran
+def start_pose(map_base):
+    """Where slam_toolbox should start localizing: the pose last recorded on
+    this map, else the map's Home waypoint (key "0"), else None. Without one,
+    slam_toolbox only searches around the map origin."""
+    saved = pose_store.load(map_base)
+    if saved:
+        x, y, yaw, saved_at = saved
+        log(f"Start pose: last position ({x:.2f}, {y:.2f}), {(time.time() - saved_at) / 3600:.1f}h old. "
+            "If Argo was moved by hand since, use Set Pose.", "ok")
+        return x, y, yaw
     try:
-        r = subprocess.run(
-            ["python3", LIFECYCLE_HELPER, "pose", "--out", LAST_POSE_PATH, "--timeout", "2.0"],
-            env=env, capture_output=True, text=True, timeout=8)
-        line = (r.stdout.strip().splitlines() or ["(no output)"])[-1]
-        log(f"Last pose for next start: {line}", "ok" if r.returncode == 0 else "warn")
-    except Exception as e:
-        log(f"Couldn't save last pose: {e}", "warn")
-
-def seed_initial_pose(env):
-    """Publishes the pose save_last_pose() captured on the PREVIOUS
-    shutdown to /initialpose, seeding slam_toolbox's scan-matcher with the
-    robot's actual last position instead of leaving it to converge from
-    nothing. Not strictly required (nav.launch.py's own comment: this
-    node's scan-matching works fine with no initial pose at all) but helps
-    convergence speed and disambiguates symmetric-looking spaces (e.g. a
-    row of visually-identical tables). Silent no-op if there's nothing
-    saved yet (first-ever start on this map) or it's too old to trust —
-    see POSE_MAX_AGE_S. Called once, right after SLAM Toolbox itself is up
-    (its /initialpose subscriber has to actually exist before this can
-    reach it — a message published before that has no subscriber to catch
-    it and is simply lost, standard ROS 2 pub/sub, not queued for a late
-    joiner)."""
-    try:
-        if not os.path.isfile(LAST_POSE_PATH):
-            return
-        with open(LAST_POSE_PATH) as f:
-            saved = json.load(f)
-        age = time.time() - saved.get("saved_at", 0)
-        if age > POSE_MAX_AGE_S:
-            log(f"Saved pose is {age / 3600:.1f}h old — too stale to trust, skipping seed", "warn")
-            return
-
-        # Wait for /initialpose subscriber to be ready (up to 5s) before publishing
-        deadline = time.time() + 5.0
-        while time.time() < deadline:
-            r = runcmd("ros2 topic info /initialpose --no-daemon 2>/dev/null | grep -q 'Subscription count'", env, timeout=2)
-            if r.returncode == 0:
-                break
-            time.sleep(0.2)
-
-        # Same covariance values RViz's own "2D Pose Estimate" publishes —
-        # see frontend/src/App.jsx's sendInitialPose, kept identical so a
-        # seeded pose behaves exactly like a manually-set one.
-        msg = (
-            '{header: {frame_id: "map"}, '
-            f'pose: {{pose: {{position: {{x: {saved["x"]}, y: {saved["y"]}, z: 0.0}}, '
-            f'orientation: {{x: 0.0, y: 0.0, z: {saved["qz"]}, w: {saved["qw"]}}}}}, '
-            'covariance: [0.25,0,0,0,0,0, 0,0.25,0,0,0,0, 0,0,0,0,0,0, '
-            '0,0,0,0,0,0, 0,0,0,0,0,0, 0,0,0,0,0,0.06853891945200942]}}'
-        )
-
-        # Retry up to 3 times with a small delay to ensure delivery
-        for attempt in range(3):
-            r = runcmd(f"ros2 topic pub -1 /initialpose geometry_msgs/msg/PoseWithCovarianceStamped "
-                       f"'{msg}' --no-daemon 2>&1", env, timeout=5)
-            if r.returncode == 0:
-                log(f"Seeded initial pose from last run ({saved['x']:.2f}, {saved['y']:.2f})", "ok")
-                return
-            if attempt < 2:
-                time.sleep(0.3)
-
-        log(f"Couldn't publish seeded initial pose after 3 attempts: {(r.stderr or r.stdout or '')[-200:]}", "warn")
-    except Exception as e:
-        log(f"Couldn't seed initial pose: {e}", "warn")
+        with open(f"{REPO_ROOT}/src/argo_mini/waypoints/{Path(map_base).name}.json") as f:
+            home = json.load(f)["0"]
+        yaw = 2.0 * math.atan2(home.get("qz", 0.0), home.get("qw", 1.0))
+        log("No saved position for this map - assuming Argo is at Home", "warn")
+        return float(home["x"]), float(home["y"]), yaw
+    except (OSError, ValueError, KeyError, TypeError):
+        log("No saved position or Home for this map - use Set Pose before sending goals", "warn")
+        return None
 
 def run_helper(args, env, timeout):
     """Run nav_lifecycle.py in the sourced ROS env. Its output is mirrored to the
@@ -861,13 +784,6 @@ def terminate_children():
         time.sleep(0.1)
 
 def cleanup(sig=None, frame=None):
-    # The launcher gives this process ~10 s after SIGTERM before it SIGKILLs it,
-    # and the nodes live in their own sessions, so a SIGKILL here would orphan
-    # every one of them. Pose capture is best-effort and therefore time-boxed so
-    # the teardown below always gets to run.
-    t = threading.Thread(target=save_last_pose, args=(_last_env,), daemon=True)
-    t.start()
-    t.join(timeout=9.0)
     stop_ui.set()
     report_progress("STOPPED", f"Stack shut down: {_last_error}" if _last_error else "Stack shut down")
     log("Shutting down – terminating all nodes...", "warn")
@@ -1008,7 +924,7 @@ def main():
         "bt_navigator", "velocity_smoother", "scan_relay",
         "robot_state_publisher", "depth_safety_shield", "ekf_node",
         "ascamera_node", "pointcloud_restamper", "behavior_server", "safety_shield",
-        "patrol_manager",
+        "patrol_manager", "nav_lifecycle.py track",
         # Both of these executables are gone, but a copy left running by an
         # older launch keeps its ROS node in the graph forever — this list is
         # the only thing that would ever reap it, and one mppi_reverse_controller
@@ -1063,7 +979,6 @@ def main():
 
     log("Sourcing ROS2 + argo_sonic workspace...", "sys")
     env = build_env(home)
-    _last_env.update(env)   # so cleanup() (a signal handler with no access to this local) can still shell out correctly
     log("Environment ready", "ok")
 
     ws           = REPO_ROOT
@@ -1117,13 +1032,14 @@ def main():
     time.sleep(0.5); step_done("Scan Relay")
 
     # ── 6. SLAM Toolbox (localization) ────────────────────────────────────────
+    pose = start_pose(map_base)
+    pose_arg = (" -p 'map_start_pose:=[{:.4f}, {:.4f}, {:.4f}]'".format(*pose)) if pose else ""
     launch("SLAM Toolbox",
            (f"ros2 run slam_toolbox localization_slam_toolbox_node --ros-args "
-            f"--params-file {slam_cfg} -p map_file_name:={map_base}"), env)
+            f"--params-file {slam_cfg} -p map_file_name:={map_base}{pose_arg}"), env)
     if not wait_topic("/map", env, timeout=40):
         log("SLAM map not published – check map file path", "warn")
     time.sleep(2); step_done("SLAM Toolbox")
-    seed_initial_pose(env)   # from the last shutdown, if any — see save_last_pose() in cleanup()
 
     # Verify sensor flow & TFs before configuring downstream Nav2 servers. This
     # is a hard gate: starting Nav2 on top of missing odometry/scan/TF is what
@@ -1131,6 +1047,9 @@ def main():
     prereq_ok, prereq_fail = wait_nav_prerequisites(env)
     if not prereq_ok:
         abort_startup(f"Prerequisite not met, Nav2 NOT started: {prereq_fail}")
+
+    # Record the localized pose from here on, for the next start.
+    launch("Pose Tracker", f"python3 {LIFECYCLE_HELPER} track --map-base '{map_base}'", env)
 
     # ── 7. NTFields Planner ───────────────────────────────────────────────────
     ntfields_model = str(ntfields_models_dir(home) / f"{Path(map_base).name}.pt")

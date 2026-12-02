@@ -22,7 +22,7 @@ Usage:
   nav_lifecycle.py check [--tf PARENT:CHILD]... [--tf-fresh PARENT:CHILD]...
                     [--topic NAME:TYPE]... [--timeout S]
   nav_lifecycle.py states NODE...
-  nav_lifecycle.py pose --out FILE [--timeout S]
+  nav_lifecycle.py track --map-base PATH_WITHOUT_EXTENSION
 
 Exit status: 0 = everything OK, 1 = a check/transition failed (reason printed
 as a single "FAIL ..." line), 2 = usage error.
@@ -177,32 +177,29 @@ class Helper:
             return f"TF {a}->{b}" + (" (fresh)" if fresh else "")
         return f"data on {a}"
 
-    def capture_pose(self, out_path, timeout):
-        """Write the robot's last localized pose (slam_toolbox's /pose, else
-        /odom) to out_path as JSON. One in-process subscription: ~1 s instead
-        of the several 5 s CLI probes shutdown used to need."""
-        import json
-        from geometry_msgs.msg import PoseWithCovarianceStamped
-        from nav_msgs.msg import Odometry
-        got = {}
-
-        def on_pose(m):
-            got.setdefault("pose", m.pose.pose)
-
-        def on_odom(m):
-            got.setdefault("odom", m.pose.pose)
-        self.node.create_subscription(PoseWithCovarianceStamped, "/pose", on_pose, qos_profile_sensor_data)
-        self.node.create_subscription(Odometry, "/odom", on_odom, qos_profile_sensor_data)
-        self.wait_until(lambda: "pose" in got, timeout)
-        src = "pose" if "pose" in got else ("odom" if "odom" in got else None)
-        if src is None:
-            say("FAIL no /pose or /odom message received")
-            return False
-        q = got[src]
-        with open(out_path, "w") as f:
-            json.dump({"x": q.position.x, "y": q.position.y, "qz": q.orientation.z,
-                       "qw": q.orientation.w, "saved_at": time.time()}, f)
-        say(f"OK   saved {src} ({q.position.x:.2f}, {q.position.y:.2f})")
+    def track_pose(self, map_base):
+        """Keep the robot's map-frame pose on disk (pose_store) until killed.
+        Reads TF rather than /pose, which is silent while the robot stands."""
+        import math
+        import pose_store
+        self._ensure_tf()
+        last, last_write = None, 0.0
+        while rclpy.ok():
+            time.sleep(1.0)
+            try:
+                t = self._tf_buffer.lookup_transform("map", "base_link", Time()).transform
+            except Exception:
+                continue
+            q = t.rotation
+            pose = (t.translation.x, t.translation.y,
+                    math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)))
+            moved = last is None or math.dist(pose[:2], last[:2]) > 0.02 or abs(pose[2] - last[2]) > 0.02
+            if moved or time.time() - last_write > 30.0:
+                try:
+                    if pose_store.save(map_base, *pose):
+                        last, last_write = pose, time.time()
+                except OSError as e:
+                    say(f"WARN could not save pose: {e}")
         return True
 
     def bringup(self, node_name, args):
@@ -315,9 +312,8 @@ def main():
     c.add_argument("--topic", action="append", default=[])
     c.add_argument("--timeout", type=float, default=30.0)
 
-    pz = sub.add_parser("pose")
-    pz.add_argument("--out", required=True)
-    pz.add_argument("--timeout", type=float, default=2.5)
+    t = sub.add_parser("track")
+    t.add_argument("--map-base", required=True)
 
     s = sub.add_parser("states")
     s.add_argument("nodes", nargs="+")
@@ -331,8 +327,8 @@ def main():
             ok = h.check([tuple(x.split(":", 1)) for x in args.tf],
                          [tuple(x.split(":", 1)) for x in args.tf_fresh],
                          [tuple(x.split(":", 1)) for x in args.topic], args.timeout)
-        elif args.cmd == "pose":
-            ok = h.capture_pose(args.out, args.timeout)
+        elif args.cmd == "track":
+            ok = h.track_pose(args.map_base)
         else:
             ok = True
             for n in args.nodes:

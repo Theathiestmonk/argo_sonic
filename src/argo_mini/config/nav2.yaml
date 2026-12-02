@@ -62,12 +62,14 @@
         # otherwise-normal travel (not an actual stall), this is the first
         # value to raise back up — try 4.0-5.0 as a middle ground before
         # going all the way back to 10.0.
-        movement_time_allowance: 2.0
+        # 6.0: this checker counts only translation, so 2.0 flagged the final
+        # turn onto a saved heading as stuck.
+        movement_time_allowance: 6.0
       goal_checker:
         plugin: "nav2_controller::SimpleGoalChecker"
-        xy_goal_tolerance: 0.40
-        # Increased from 0.20 to reduce excessive turning at goal
-        yaw_goal_tolerance: 1.57
+        xy_goal_tolerance: 0.20
+        # 1.57 let Argo stop up to 90 deg off the saved heading.
+        yaw_goal_tolerance: 0.35
         stateful: true
       FollowPath:
         plugin: "nav2_mppi_controller::MPPIController"

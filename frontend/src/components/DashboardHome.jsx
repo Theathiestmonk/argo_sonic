@@ -413,10 +413,15 @@ const DashboardHomeComponent = forwardRef(({ launcherUrl, selectedMap, connected
       setCurPos(navGotoStatus.destination || curPos)
     } else if (!navGotoStatus.running) {
       setCurStatus('Idle')
-      setGoalMarker(null)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [navGotoStatus])
+
+  // The goal stays on the map after a cancel; the planner sends an empty
+  // path once the robot reaches it.
+  useEffect(() => {
+    if (plannedPath && plannedPath.length === 0) setGoalMarker(null)
+  }, [plannedPath])
 
   // Same polling pattern — independent state, own endpoint,
   // so the E-Stop button's label always reflects the actual backend state
@@ -519,7 +524,7 @@ const DashboardHomeComponent = forwardRef(({ launcherUrl, selectedMap, connected
     // Publish goal to /goal_pose topic
     ros.publish('/goal_pose', 'geometry_msgs/PoseStamped', {
       header: { frame_id: 'map', stamp: { sec: 0, nanosec: 0 } },
-      pose: { position: { x: dest.x, y: dest.y, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } },
+      pose: { position: { x: dest.x, y: dest.y, z: 0 }, orientation: { x: 0, y: 0, z: dest.qz, w: dest.qw } },
     })
     showToast(`Navigating to ${name}`, 'ok')
     addActivity(name, 'Navigate')
@@ -534,7 +539,7 @@ const DashboardHomeComponent = forwardRef(({ launcherUrl, selectedMap, connected
   const sendZeroVelocity = () => {
     if (!ros?.connection?.isConnected) return
     try {
-      const cmdVelTopic = ros.topic('/cmd_vel', 'geometry_msgs/Twist')
+      const cmdVelTopic = ros.topic('/cmd_vel_teleop', 'geometry_msgs/Twist')
       cmdVelTopic?.publish({ linear: { x: 0, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0 } })
     } catch (e) {
       console.log('Could not send zero velocity:', e)
@@ -545,7 +550,7 @@ const DashboardHomeComponent = forwardRef(({ launcherUrl, selectedMap, connected
     sendZeroVelocity()
     fetch(`${launcherUrl}/estop`, { method: 'POST' })
       .then(r => { if (!r.ok) throw new Error(r.status); setEstopped(true); showToast('E-STOP: motors cut', 'danger') })
-      .catch(() => showToast('Could not reach launcher for E-STOP', 'danger'))
+      .catch(() => showToast('E-STOP failed — cut motor power', 'danger'))
   }
 
   // Joystick button: bring up serial_bridge alone so manual driving works
@@ -605,7 +610,7 @@ const DashboardHomeComponent = forwardRef(({ launcherUrl, selectedMap, connected
   const trip = navGotoStatus.running
     ? { title: 'Navigating', sub: navGotoStatus.destination ? `To ${navGotoStatus.destination}` : (navGotoStatus.phase_text || 'On a trip'), busy: true }
     : goalMarker || (plannedPath && plannedPath.length > 1)
-      ? { title: 'Navigating', sub: 'To the selected goal', busy: true }
+      ? { title: 'Route to goal', sub: 'To the selected goal', busy: false }
       : { title: 'Idle', sub: navReady ? 'Ready for a task' : 'Start Argo to begin', busy: false }
 
   const hour = new Date().getHours()
@@ -746,7 +751,7 @@ const DashboardHomeComponent = forwardRef(({ launcherUrl, selectedMap, connected
         ) },
         robot: { title: 'Robot status', node: (
           <RobotStatusCard connected={connected} battery={battery} task={trip} estopped={estopped} onResume={estopResume}
-          navSteps={showStartup ? (navProgress.steps || []) : null} navPercent={showStartup ? (navProgress.percent || 0) : 0}
+          navInfo={{ done: navProgress.done, total: navProgress.total, elapsed: navProgress.elapsed }} navSteps={showStartup ? (navProgress.steps || []) : null} navPercent={showStartup ? (navProgress.percent || 0) : 0}
           navError={navState === 'running' && navProgress.status === 'ERROR' ? (navProgress.message || 'Startup failed') : null} onRetry={startNav} navStopping={stopping} />
         ) },
         orders: { title: 'Active orders', node: <ActiveOrdersCard list={orderList} currency={menu.currency} onDispatch={dispatchOrder} onClear={clearOrder} onViewAll={onViewOrders} /> },

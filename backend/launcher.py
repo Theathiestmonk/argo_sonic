@@ -39,6 +39,8 @@ Endpoints (CORS-open so the browser can call them directly):
     GET  /maps/<name>/preview      →  raw bytes of <name>.pgm
     GET  /waypoints/<map_name>     →  JSON content of waypoints/<map_name>.json
                                        (empty {} if that map has no waypoints yet)
+    POST /pose/track               →  body {"map": str}; while mapping, record
+                                       the robot's pose on that saved map
     POST /waypoints/<map_name>     →  body is the full waypoints dict; overwrites
                                        the file (mirrors waypoint_manager.py's own
                                        full-rewrite save_waypoints() semantics)
@@ -307,6 +309,8 @@ ROBOT_UID    = os.environ.get('ROBOT_UID', 'SONIC-001')
 # namespace/approach as sonic/seed_db.py's menu_item_uuid().
 MENU_UUID_NAMESPACE = uuid_lib.UUID('6f6a1e2e-4b8a-5e3a-9c2a-2f2f2f2f2f2f')
 _VOICE_ACTIONS = {'order', 'deliver', 'bill', 'room_service'}
+NAV_HISTORY_PATH = '/tmp/argo_nav_progress_history'   # every step of the current run
+NAV_TOTAL_STEPS = 15   # step_done() calls in argo_sonic_nav.py
 NAV_PROGRESS_PATH = '/tmp/argo_nav_progress'  # written by NAV_SCRIPT (whichever nav script is active)
 NAV_LOG_PATH       = '/tmp/argo_nav_output.log'  # full stdout+stderr of the current/last NAV_SCRIPT run
 NAV_LOG_TAIL_LINES = 300
@@ -1062,6 +1066,35 @@ _mode: str | None = None
 _map: str | None = None   # only set when _mode == 'navigate'
 _lock = threading.Lock()
 
+_pose_tracker: subprocess.Popen | None = None   # records the pose while mapping
+
+
+def _stop_pose_tracker():
+    global _pose_tracker
+    if _pose_tracker and _pose_tracker.poll() is None:
+        try:
+            os.killpg(os.getpgid(_pose_tracker.pid), signal.SIGKILL)
+            _pose_tracker.wait(timeout=3)
+        except (ProcessLookupError, subprocess.TimeoutExpired):
+            pass
+    _pose_tracker = None
+
+
+def _start_pose_tracker(map_name):
+    """After a map is saved, keep recording where Argo is on it, so the first
+    navigate start on the new map knows its position."""
+    global _pose_tracker
+    _stop_pose_tracker()
+    cmd = (
+        'source /opt/ros/humble/setup.bash && '
+        f'source {_ROOT}/install/setup.bash && '
+        'export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp && '
+        f'exec python3 {shlex.quote(os.path.join(_ROOT, "nav_lifecycle.py"))} '
+        f'track --map-base {shlex.quote(os.path.join(MAPS_DIR, map_name))}'
+    )
+    _pose_tracker = subprocess.Popen(['bash', '-c', cmd], start_new_session=True)
+
+
 def _stop_locked():
     """Kill the current process group, if any, and block until it's
     genuinely gone before returning. Caller must hold _lock.
@@ -1080,6 +1113,7 @@ def _stop_locked():
     (see stopNav()'s window.confirm in DashboardHome.jsx), not a hot path.
     """
     global _proc, _mode, _map
+    _stop_pose_tracker()
     if _proc and _proc.poll() is None:
         pid = _proc.pid
         try:
@@ -1104,6 +1138,7 @@ def _stop_locked():
                     _proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     print(f'[launcher] pid={pid} did not die even after SIGKILL — giving up waiting')
+        _kill_serial_bridge()
     _proc, _mode, _map = None, None, None
     # The wake-word loop is intentionally left running here — it's always
     # live once the launcher itself is up (see the bootstrap at the bottom
@@ -1251,6 +1286,19 @@ SERIAL_INVERT_RIGHT = True  # right motor spins opposite to left after the Oct-2
 SERIAL_REVERSE_DRIVE = True  # camera end is the front (keep matched with argo_sonic_nav.py)
 
 
+def _kill_serial_bridge():
+    """Kill every serial_bridge and stop the motors. True if that worked."""
+    try:
+        r = subprocess.run(['bash', os.path.join(_ROOT, 'sh', 'kill_motor_bridge.sh')],
+                           capture_output=True, text=True, timeout=12)
+    except subprocess.TimeoutExpired:
+        print('[launcher] kill_motor_bridge.sh timed out')
+        return False
+    if r.returncode != 0:
+        print(f'[launcher] kill_motor_bridge.sh failed: {r.stderr.strip()[-300:]}')
+    return r.returncode == 0
+
+
 def _estop_locked():
     """Send explicit zero-velocity commands before killing serial_bridge —
     confirmed as a real bug otherwise: the ESP32 firmware just keeps
@@ -1274,22 +1322,24 @@ def _estop_locked():
         "source /opt/ros/humble/setup.bash && "
         f"source {_ROOT}/install/setup.bash && "
         "export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp && "
-        "ros2 topic pub -r 10 -t 12 /cmd_vel geometry_msgs/msg/Twist "
+        "ros2 topic pub -r 10 -t 12 /cmd_vel_teleop geometry_msgs/msg/Twist "
         "'{linear: {x: 0.0, y: 0.0, z: 0.0}, angular: {x: 0.0, y: 0.0, z: 0.0}}'"
     )
     try:
         subprocess.run(['bash', '-c', zero_cmd], capture_output=True, timeout=8)
     except subprocess.TimeoutExpired:
         pass  # still fall through to the kill below regardless
-    subprocess.run(['pkill', '-9', '-f', 'serial_bridge'], capture_output=True)
+    killed = _kill_serial_bridge()
     _serial_proc = None
     _serial_estopped = True
+    return killed
 
 
 def _estop_resume_locked():
     """Relaunch serial_bridge directly, sourcing the same ROS environment
     argo_sonic_nav.py's own build_env() does. Caller must hold _serial_lock."""
     global _serial_proc, _serial_estopped
+    _kill_serial_bridge()   # never start a second bridge beside a survivor
     cmd = (
         "source /opt/ros/humble/setup.bash && "
         f"source {_ROOT}/install/setup.bash && "
@@ -1328,7 +1378,7 @@ def _rosbridge_already_running():
 def _teleop_start_locked():
     global _teleop_serial_proc, _teleop_rosbridge_proc
     _teleop_stop_locked()
-    subprocess.run(['pkill', '-9', '-f', 'serial_bridge'], capture_output=True)
+    _kill_serial_bridge()
     time.sleep(1)
     subprocess.run(
         "chmod 666 /dev/esp32 /dev/lidar 2>/dev/null || "
@@ -1406,6 +1456,48 @@ def _teleop_stop_locked():
     _teleop_rosbridge_proc = None
 
 
+def _read_lines(path):
+    try:
+        with open(path, 'r', errors='replace') as f:
+            return f.read().splitlines()
+    except OSError:
+        return []
+
+
+def _parse_progress(line):
+    """kind|epoch_seconds|message, or None for anything else."""
+    parts = line.split('|', 2)
+    if len(parts) != 3 or not parts[1].isdigit():
+        return None
+    return parts[0], int(parts[1]), parts[2]
+
+
+def _nav_progress_snapshot():
+    """Latest startup status plus step history, percentage and timings."""
+    lines = _read_lines(NAV_PROGRESS_PATH)
+    latest = _parse_progress(lines[0]) if lines else None
+    status, timestamp, message = latest if latest else (None, None, None)
+    steps, done, started = [], set(), None
+    for entry in filter(None, map(_parse_progress, _read_lines(NAV_HISTORY_PATH))):
+        kind, ts, text = entry
+        started = started or ts
+        steps.append({'kind': kind, 'timestamp': ts, 'message': text})
+        words = text.split()
+        if words[:2] == ['Ready', '>>']:
+            done.add(' '.join(words[2:]))
+    count = min(len(done), NAV_TOTAL_STEPS)
+    if status == 'READY':
+        count, percent = NAV_TOTAL_STEPS, 100
+    else:
+        percent = min(99, count * 100 // NAV_TOTAL_STEPS)   # 100 only once READY
+    now = int(time.time())
+    end = timestamp if status in ('READY', 'ERROR') and timestamp else now
+    return {'status': status, 'message': message, 'timestamp': timestamp,
+            'age': now - timestamp if timestamp else None,
+            'percent': percent, 'done': count, 'total': NAV_TOTAL_STEPS,
+            'elapsed': max(0, end - started) if started else 0, 'steps': steps}
+
+
 # ── HTTP handler ─────────────────────────────────────────────────────────────
 
 class Handler(BaseHTTPRequestHandler):
@@ -1425,21 +1517,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({'running': running, 'pid': pid, 'mode': mode, 'map': map_})
 
         elif self.path == '/nav_progress':
-            status, message, timestamp = None, None, None
-            if os.path.isfile(NAV_PROGRESS_PATH):
-                with open(NAV_PROGRESS_PATH, 'r') as f:
-                    raw = f.read().strip()
-                # status|epoch_seconds|message — see argo_sonic_nav.py's
-                # report_progress() (or sh/start_argo_nav_ui.sh's
-                # report()/report_error()/report_ready()) for the writer.
-                parts_ = raw.split('|', 2)
-                if len(parts_) == 3:
-                    status, ts_str, message = parts_
-                    try:
-                        timestamp = int(ts_str)
-                    except ValueError:
-                        timestamp = None
-            self._json({'status': status, 'message': message, 'timestamp': timestamp})
+            self._json(_nav_progress_snapshot())
 
         elif self.path == '/nav_log':
             log = ''
@@ -1599,7 +1677,22 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         global _proc, _mode, _map
 
-        if self.path == '/start':
+        if self.path == '/pose/track':
+            try:
+                length = int(self.headers.get('Content-Length', 0))
+                map_name = _safe_name(json.loads(self.rfile.read(length)).get('map'))
+            except (ValueError, json.JSONDecodeError, AttributeError):
+                map_name = None
+            if not map_name:
+                self._json({'ok': False, 'error': 'invalid map name'}, 400)
+                return
+            with _lock:
+                mapping = _proc and _proc.poll() is None and _mode != 'navigate'
+                if mapping:
+                    _start_pose_tracker(map_name)
+            self._json({'ok': bool(mapping)})
+
+        elif self.path == '/start':
             mode = 'auto'
             map_name = None
             try:
@@ -1625,7 +1718,10 @@ class Handler(BaseHTTPRequestHandler):
 
             with _lock:
                 already = _proc and _proc.poll() is None
-                if already and _mode == mode and _map == map_name:
+                # A failed start leaves the script alive, so Retry must restart
+                # it instead of answering "already_running".
+                failed = already and _nav_progress_snapshot()['status'] == 'ERROR'
+                if already and not failed and _mode == mode and _map == map_name:
                     self._json({'ok': True, 'status': 'already_running', 'pid': _proc.pid, 'mode': _mode, 'map': _map})
                     return
                 if already:
@@ -1649,12 +1745,15 @@ class Handler(BaseHTTPRequestHandler):
                 # previous run stays in the file until this run's own first
                 # report() call overwrites it, and GET /nav_progress can
                 # read that leftover status as if it were current.
-                try:
-                    with open(NAV_PROGRESS_PATH, 'w'):
+                # The history is cleared too, or the previous run's steps show
+                # as this run's progress until the script resets them.
+                for path in (NAV_PROGRESS_PATH, NAV_HISTORY_PATH):
+                    try:
+                        with open(path, 'w'):
+                            pass
+                        os.chmod(path, 0o666)
+                    except OSError:
                         pass
-                    os.chmod(NAV_PROGRESS_PATH, 0o666)
-                except OSError:
-                    pass
                 # Fresh log file per run ('w', not 'a') — otherwise GET
                 # /nav_log would show a previous run's output stitched onto
                 # this one with no clear boundary. Same cross-user
@@ -1977,7 +2076,11 @@ class Handler(BaseHTTPRequestHandler):
 
         elif self.path == '/estop':
             with _serial_lock:
-                _estop_locked()
+                killed = _estop_locked()
+            if not killed:
+                print('[launcher] EMERGENCY STOP FAILED — motors may still be powered')
+                self._json({'ok': False, 'error': 'kill_failed'}, 500)
+                return
             print('[launcher] EMERGENCY STOP — serial_bridge killed')
             self._json({'ok': True, 'status': 'estopped'})
 
