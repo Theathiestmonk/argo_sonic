@@ -1245,7 +1245,10 @@ _serial_estopped = False
 _serial_lock = threading.Lock()
 SERIAL_PORT = '/dev/ttyUSB1'
 SERIAL_BAUD = 115200
-SERIAL_LEFT_TICK_SCALE = 0.66
+SERIAL_LEFT_TICK_SCALE = 1.0
+SERIAL_INVERT_LEFT = False
+SERIAL_INVERT_RIGHT = True  # right motor spins opposite to left after the Oct-2026 rebuild
+SERIAL_REVERSE_DRIVE = True  # camera end is the front (keep matched with argo_sonic_nav.py)
 
 
 def _estop_locked():
@@ -1293,7 +1296,10 @@ def _estop_resume_locked():
         "export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp && "
         "ros2 run argo_mini serial_bridge --ros-args "
         f"-p port:={SERIAL_PORT} -p baud:={SERIAL_BAUD} "
-        f"-p left_tick_scale:={SERIAL_LEFT_TICK_SCALE}"
+        f"-p left_tick_scale:={SERIAL_LEFT_TICK_SCALE} "
+        f"-p invert_left:={'true' if SERIAL_INVERT_LEFT else 'false'} "
+        f"-p invert_right:={'true' if SERIAL_INVERT_RIGHT else 'false'} "
+        f"-p reverse_drive:={'true' if SERIAL_REVERSE_DRIVE else 'false'}"
     )
     _serial_proc = subprocess.Popen(
         ['bash', '-c', cmd],

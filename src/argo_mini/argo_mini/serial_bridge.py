@@ -10,18 +10,11 @@ import math
 import time
 import signal
 
-# Effective radius, not the measured one: a 10 s straight drive at 0.15 m/s
-# (2026-11-12) read 1.301 m on /odom while a tape measured 1.50 m, so
-# real/odom = 1.153. Scaling the radius fixes both directions at once —
-# odometry metres-per-tick goes up by that factor AND _v_to_rpm() asks the
-# motors for proportionally fewer RPM, so a commanded 0.15 m/s is really
-# 0.15 m/s. (Previously every command moved ~15% faster than asked.)
-# 0.08255 (nominal) * 1.5 / 1.301 = 0.09518. Single measurement: re-run the
-# straight-line test and re-tune if odom and tape still disagree.
-WHEEL_RADIUS    = 0.09518
+# Nominal radius of the 7 in diameter tyres (not yet tape-calibrated).
+WHEEL_RADIUS    = 0.0889
 WHEEL_BASE      = 0.41
-POLE_PAIRS      = 10
-TICKS_PER_REV   = POLE_PAIRS * 6   # 60 ticks/rev (10 pole pairs ? 6 Hall edges)
+POLE_PAIRS      = 15
+TICKS_PER_REV   = POLE_PAIRS * 6   # 90 ticks/rev (15 pole pairs x 6 Hall edges)
 METERS_PER_TICK = (2 * math.pi * WHEEL_RADIUS) / TICKS_PER_REV
 
 # IMU complementary filter ? how much to trust IMU gyro vs wheel odometry for angle
@@ -52,6 +45,9 @@ class SerialBridge(Node):
         self.declare_parameter('invert_left', False)
         # Default True: right motor spins opposite to left after the Oct-2026 rebuild.
         self.declare_parameter('invert_right', True)
+        # Swap which end is the front: forward/back reverse, turning is unchanged.
+        self.declare_parameter('reverse_drive', False)
+        self.reverse_drive = self.get_parameter('reverse_drive').value
         port = self.get_parameter('port').value
         baud = self.get_parameter('baud').value
         self.forward_only       = self.get_parameter('forward_only').value
@@ -216,6 +212,9 @@ class SerialBridge(Node):
         if self.forward_only and lin < 0.0:
             lin = 0.0
 
+        if self.reverse_drive:
+            lin = -lin
+
         if abs(lin) < 0.01 and abs(ang) < 0.01:
             rpm_l, rpm_r = 0.0, 0.0
         else:
@@ -368,6 +367,11 @@ class SerialBridge(Node):
         self._bad_tick_streak = 0
         self.prev_left  = left_ticks
         self.prev_right = right_ticks
+
+        # Same 180-degree flip for odometry: the wheels trade sides and signs, so
+        # distance changes sign while the turn (dr - dl) stays the same.
+        if self.reverse_drive:
+            dl, dr = -dr, -dl
 
         d_center      = (dl + dr) / 2.0
         d_theta_wheel = (dr - dl) / WHEEL_BASE

@@ -27,7 +27,7 @@
 // Measured 2026-10-31: with a shared floor of 108 the left motor cannot run
 // below ~37 RPM while the right reaches ~30, so slow straight drives curve right.
 int dacMinL = DAC_MIN, dacMinR = DAC_MIN;
-#define POLE_PAIRS    10
+#define POLE_PAIRS    15   // 90 counts per wheel turn on all 3 Hall wires
 #define TICKS_PER_REV (POLE_PAIRS * 6)
 
 // ── Ultrasonic sensors (HC-SR04) ────────────────────────────────────────────
@@ -124,10 +124,10 @@ void updateUS(uint32_t now) {
   fireUS();   // arm the next reading cycle
 }
 
-// ── Left encoder correction (left encoder reads half pulses vs right) ──────
+// ── Left encoder correction ─────────────────────────────────────────────────
 // Multiply left measured RPM by this factor to get true physical RPM.
-// Set to match left_tick_scale in serial_bridge.py (calibrated = 2.0)
-#define LEFT_TICK_SCALE 0.66f
+// Keep matched to left_tick_scale on the Jetson. 1.0 now all six Hall wires work.
+#define LEFT_TICK_SCALE 1.0f
 
 // ── RPM velocity PI controller ──────────────────────────────────────────────
 // Tune on hardware if needed:
@@ -152,13 +152,25 @@ volatile long     rightTicks  = 0;
 volatile uint32_t leftPulses  = 0;
 volatile uint32_t rightPulses = 0;
 
-void IRAM_ATTR leftISR() {
-  if (leftReverse) leftTicks -= 1; else leftTicks += 1;
-  leftPulses += 1;
-}
-void IRAM_ATTR rightISR() {
-  if (rightReverse) rightTicks -= 1; else rightTicks += 1;
-  rightPulses += 1;
+// Hall noise filter. Each wire gets its own timer: an edge that arrives within
+// HALL_MIN_EDGE_US of the last ACCEPTED edge on the same wire is noise and is
+// ignored. Fixed-DAC tests (2026-11-27): the extra counts on a noisy wire matched
+// its edges spaced under 1 ms. Real edges on one wire were ~20 ms apart at DAC 130.
+#define HALL_MIN_EDGE_US 1000UL
+volatile uint32_t hallLastUs[6] = {0};   // LA LB LC RA RB RC
+
+void IRAM_ATTR hallISR(void *arg) {
+  int i = (int)arg;
+  uint32_t t = micros();
+  if (t - hallLastUs[i] < HALL_MIN_EDGE_US) return;
+  hallLastUs[i] = t;
+  if (i < 3) {
+    if (leftReverse) leftTicks -= 1; else leftTicks += 1;
+    leftPulses += 1;
+  } else {
+    if (rightReverse) rightTicks -= 1; else rightTicks += 1;
+    rightPulses += 1;
+  }
 }
 
 // ── Motor drive ──────────────────────────────────────────────────────────────
@@ -301,12 +313,10 @@ void setup() {
   pinMode(HALL_LA, INPUT); pinMode(HALL_LB, INPUT); pinMode(HALL_LC, INPUT);
   pinMode(HALL_RA, INPUT); pinMode(HALL_RB, INPUT); pinMode(HALL_RC, INPUT);
 
-  attachInterrupt(digitalPinToInterrupt(HALL_LA), leftISR,  CHANGE);
-  attachInterrupt(digitalPinToInterrupt(HALL_LB), leftISR,  CHANGE);
-  attachInterrupt(digitalPinToInterrupt(HALL_LC), leftISR,  CHANGE);
-  attachInterrupt(digitalPinToInterrupt(HALL_RA), rightISR, CHANGE);
-  attachInterrupt(digitalPinToInterrupt(HALL_RB), rightISR, CHANGE);
-  attachInterrupt(digitalPinToInterrupt(HALL_RC), rightISR, CHANGE);
+  const uint8_t hallPins[6] = {HALL_LA, HALL_LB, HALL_LC, HALL_RA, HALL_RB, HALL_RC};
+  for (int i = 0; i < 6; i++) {
+    attachInterruptArg(digitalPinToInterrupt(hallPins[i]), hallISR, (void *)i, CHANGE);
+  }
 
   pinMode(DIR_L, OUTPUT); digitalWrite(DIR_L, HIGH);
   pinMode(DIR_R, OUTPUT); digitalWrite(DIR_R, HIGH);

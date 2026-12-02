@@ -740,7 +740,7 @@ def lc_ntfields(node, env, model_path=None):
                    post_action=("/compute_path_to_pose:nav2_msgs/action/ComputePathToPose",))
 
 SERIAL_BRIDGE_CMD = ("ros2 run argo_mini serial_bridge --ros-args "
-                     "-p port:=/dev/esp32 -p baud:=115200 -p left_tick_scale:=0.51 -p invert_right:=true")
+                     "-p port:=/dev/esp32 -p baud:=115200 -p left_tick_scale:=1.0 -p invert_right:=true -p reverse_drive:=true")
 
 def start_serial_bridge(env):
     return launch_with_telem("Serial Bridge", SERIAL_BRIDGE_CMD, env)

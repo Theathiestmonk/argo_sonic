@@ -19,6 +19,51 @@ const StopIcon = () => <svg width="18" height="18" viewBox="0 0 18 18" fill="cur
 const STOP_REPEAT_MS    = 80
 const STOP_REPEAT_COUNT = 15   // 1.2s of zero commands — comfortably covers the worst-case ramp-down
 
+// Drive commands, before the speed slider multiplies BOTH linear and angular.
+const HALF_BASE = 0.41 / 2     // must match WHEEL_BASE in serial_bridge.py
+const FWD  = 0.3
+const BACK = 0.2
+// Turning on the spot: each wheel runs as fast as it does driving forward.
+const SPIN = FWD / HALF_BASE
+// Diagonals steer like a car: the outer wheel keeps the straight-line speed and
+// the inner one runs at this fraction of it. Lower = sharper curve.
+const CURVE_INNER = 0.6
+const curve = (v, side) => [               // side: +1 = left, -1 = right
+  v * (1 + CURVE_INNER) / 2,
+  // v is negative in reverse, which flips the rotation like a car backing up:
+  // back+right moves the robot back and to the right.
+  side * v * (1 - CURVE_INNER) / 2 / HALF_BASE,
+]
+const DRIVE = {
+  fwd:       [ FWD,   0],
+  back:      [-BACK,  0],
+  left:      [ 0,     SPIN],
+  right:     [ 0,    -SPIN],
+  fwdLeft:   curve( FWD,   1),
+  fwdRight:  curve( FWD,  -1),
+  backLeft:  curve(-BACK,  1),
+  backRight: curve(-BACK, -1),
+}
+
+const KEY_AXES = {
+  arrowup: 'up', w: 'up', arrowdown: 'down', s: 'down',
+  arrowleft: 'left', a: 'left', arrowright: 'right', d: 'right',
+}
+
+// Direction for the keys currently held, listed oldest first. When two opposite
+// keys are both held, the most recently pressed one wins.
+const directionFor = (keys) => {
+  const axes = keys.map(k => KEY_AXES[k])
+  const latest = (a, b) => axes.reduce((found, x) => (x === a || x === b ? x : found), null)
+  const drive = latest('up', 'down')
+  const turn  = latest('left', 'right')
+  if (!drive) return turn
+  const base = drive === 'up' ? 'fwd' : 'back'
+  return turn ? base + (turn === 'left' ? 'Left' : 'Right') : base
+}
+
+const Diagonal = ({ deg }) => <span style={{ display: 'flex', transform: `rotate(${deg}deg)` }}><ChUp /></span>
+
 export default function TeleopPad({ connected, compact = false }) {
   const holdRef  = useRef(null)
   const stopRef  = useRef(null)
@@ -42,7 +87,7 @@ export default function TeleopPad({ connected, compact = false }) {
       }
       topic.publish({
         linear: { x: lx * speed, y: 0, z: 0 },
-        angular: { x: 0, y: 0, z: az },
+        angular: { x: 0, y: 0, z: az * speed },
       })
     } catch (e) {
       console.warn('Failed to publish cmd_vel:', e)
@@ -90,14 +135,8 @@ export default function TeleopPad({ connected, compact = false }) {
   // exactly (same press()/release(), same continuous-hold behavior). The
   // listener is attached for as long as this component is mounted, which
   // is exactly "the teleop window is open" — nothing else to gate on.
-  const activeKeyRef = useRef(null)
+  const heldKeysRef = useRef([])
   useEffect(() => {
-    const KEY_DIRS = {
-      arrowup:    ['fwd',   0.3,  0],    w: ['fwd',   0.3,  0],
-      arrowdown:  ['back', -0.2,  0],    s: ['back', -0.2,  0],
-      arrowleft:  ['left',  0,    0.7],  a: ['left',  0,    0.7],
-      arrowright: ['right', 0,   -0.7],  d: ['right', 0,   -0.7],
-    }
     const isTypingTarget = (el) =>
       !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)
 
@@ -106,28 +145,28 @@ export default function TeleopPad({ connected, compact = false }) {
       if (isTypingTarget(document.activeElement)) return      // e.g. the "save spot" name field
       if (e.key === 'Escape') {                                // always-available keyboard stop
         e.preventDefault()
-        activeKeyRef.current = null
+        heldKeysRef.current = []
         stopNow()
         return
       }
-      const mapped = KEY_DIRS[e.key.toLowerCase()]
-      if (!mapped) return
+      const key = e.key.toLowerCase()
+      if (!KEY_AXES[key]) return
       e.preventDefault()                                       // stop arrow keys from scrolling the page
       if (e.repeat) return                                     // OS key-repeat — press()'s own interval already drives movement
-      activeKeyRef.current = e.key.toLowerCase()
-      press(mapped[0], mapped[1], mapped[2])
+      heldKeysRef.current = [...heldKeysRef.current.filter(k => k !== key), key]
+      const dir = directionFor(heldKeysRef.current)
+      press(dir, ...DRIVE[dir])
     }
     const handleKeyUp = (e) => {
       const key = e.key.toLowerCase()
-      if (!KEY_DIRS[key]) return
+      if (!heldKeysRef.current.includes(key)) return
       e.preventDefault()
-      // Only release if this key is the one actually driving movement —
-      // e.g. releasing an already-overridden key (w held, then d pressed,
-      // then w released) shouldn't stop the newer direction.
-      if (activeKeyRef.current === key) {
-        activeKeyRef.current = null
-        release()
-      }
+      // Letting go of one key of a combination carries on with what is still
+      // held (e.g. release Right while Up stays down -> straight ahead).
+      heldKeysRef.current = heldKeysRef.current.filter(k => k !== key)
+      const dir = directionFor(heldKeysRef.current)
+      if (dir) press(dir, ...DRIVE[dir])
+      else release()
     }
     // If the window loses focus while a key is held (alt-tab, clicking
     // outside the page, a browser dialog stealing focus, ...), the
@@ -136,8 +175,8 @@ export default function TeleopPad({ connected, compact = false }) {
     // no keyboard event left to stop it. Force a release whenever focus
     // leaves, same as physically letting go of the key.
     const handleBlur = () => {
-      if (activeKeyRef.current) {
-        activeKeyRef.current = null
+      if (heldKeysRef.current.length) {
+        heldKeysRef.current = []
         release()
       }
     }
@@ -154,7 +193,8 @@ export default function TeleopPad({ connected, compact = false }) {
   const sz = compact ? 68 : 80
   const br = compact ? 18 : 22
 
-  const Btn = ({ id, icon, label, lx, az }) => {
+  const Btn = ({ id, icon, label }) => {
+    const [lx, az] = DRIVE[id]
     const on = active === id
     return (
       <button
@@ -186,13 +226,15 @@ export default function TeleopPad({ connected, compact = false }) {
     <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 18 }}>
       <div style={{
         display: 'grid',
-        gridTemplateAreas: `". up ." "left stop right" ". down ."`,
+        gridTemplateAreas: `"nw up ne" "left stop right" "sw down se"`,
         gridTemplateColumns: `${sz}px ${sz}px ${sz}px`,
         gridTemplateRows: `${sz}px ${sz}px ${sz}px`,
         gap: compact ? 8 : 10,
       }}>
-        <div style={{ gridArea: 'up' }}>    <Btn id="fwd"   icon={<ChUp />}    label="FORWARD" lx={0.3}  az={0}    /></div>
-        <div style={{ gridArea: 'left' }}>  <Btn id="left"  icon={<ChLeft />}  label="LEFT"    lx={0}    az={0.7}  /></div>
+        <div style={{ gridArea: 'nw' }}>    <Btn id="fwdLeft"   icon={<Diagonal deg={-45} />}  label="FWD L" /></div>
+        <div style={{ gridArea: 'up' }}>    <Btn id="fwd"       icon={<ChUp />}                label="FORWARD" /></div>
+        <div style={{ gridArea: 'ne' }}>    <Btn id="fwdRight"  icon={<Diagonal deg={45} />}   label="FWD R" /></div>
+        <div style={{ gridArea: 'left' }}>  <Btn id="left"      icon={<ChLeft />}              label="LEFT" /></div>
         <div style={{ gridArea: 'stop' }}>
           <button
             onPointerDown={stopNow}
@@ -210,8 +252,10 @@ export default function TeleopPad({ connected, compact = false }) {
             {!compact && <span style={{ fontSize: 8.5, fontWeight: 800, letterSpacing: '0.1em' }}>STOP</span>}
           </button>
         </div>
-        <div style={{ gridArea: 'right' }}> <Btn id="right" icon={<ChRight />} label="RIGHT"   lx={0}    az={-0.7} /></div>
-        <div style={{ gridArea: 'down' }}>  <Btn id="back"  icon={<ChDown />}  label="BACK"    lx={-0.2} az={0}    /></div>
+        <div style={{ gridArea: 'right' }}> <Btn id="right"     icon={<ChRight />}             label="RIGHT" /></div>
+        <div style={{ gridArea: 'sw' }}>    <Btn id="backLeft"  icon={<Diagonal deg={-135} />} label="BACK L" /></div>
+        <div style={{ gridArea: 'down' }}>  <Btn id="back"      icon={<ChDown />}              label="BACK" /></div>
+        <div style={{ gridArea: 'se' }}>    <Btn id="backRight" icon={<Diagonal deg={135} />}  label="BACK R" /></div>
       </div>
 
       {/* Speed */}
