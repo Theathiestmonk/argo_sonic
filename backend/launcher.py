@@ -1243,7 +1243,7 @@ def _wake_stop_locked():
 _serial_proc: subprocess.Popen | None = None
 _serial_estopped = False
 _serial_lock = threading.Lock()
-SERIAL_PORT = '/dev/ttyUSB1'
+SERIAL_PORT = '/dev/esp32'
 SERIAL_BAUD = 115200
 SERIAL_LEFT_TICK_SCALE = 1.0
 SERIAL_INVERT_LEFT = False
@@ -1331,8 +1331,8 @@ def _teleop_start_locked():
     subprocess.run(['pkill', '-9', '-f', 'serial_bridge'], capture_output=True)
     time.sleep(1)
     subprocess.run(
-        "chmod 666 /dev/ttyUSB0 /dev/ttyUSB1 2>/dev/null || "
-        "sudo chmod 666 /dev/ttyUSB0 /dev/ttyUSB1 2>/dev/null || true",
+        "chmod 666 /dev/esp32 /dev/lidar 2>/dev/null || "
+        "sudo chmod 666 /dev/esp32 /dev/lidar 2>/dev/null || true",
         shell=True,
     )
     if _rosbridge_already_running():
@@ -1352,7 +1352,10 @@ def _teleop_start_locked():
         "export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp && "
         "ros2 run argo_mini serial_bridge --ros-args "
         f"-p port:={SERIAL_PORT} -p baud:={SERIAL_BAUD} "
-        f"-p left_tick_scale:={SERIAL_LEFT_TICK_SCALE}"
+        f"-p left_tick_scale:={SERIAL_LEFT_TICK_SCALE} "
+        f"-p invert_left:={'true' if SERIAL_INVERT_LEFT else 'false'} "
+        f"-p invert_right:={'true' if SERIAL_INVERT_RIGHT else 'false'} "
+        f"-p reverse_drive:={'true' if SERIAL_REVERSE_DRIVE else 'false'}"
     )
     _teleop_serial_proc = subprocess.Popen(
         ['bash', '-c', serial_cmd],
